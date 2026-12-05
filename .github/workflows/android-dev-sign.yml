@@ -1,0 +1,269 @@
+name: Sign Android DEV with the existing certificate
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: Verify the installed signing lineage, or stage an owner-approved update
+        type: choice
+        default: sign-check
+        options: [sign-check, stage-update]
+      source_ref:
+        description: 'stage-update: exact existing DEV branch or tag'
+        type: string
+      source_commit:
+        description: 'stage-update: verified exact source commit SHA-1'
+        type: string
+      source_tree:
+        description: 'stage-update: verified exact Git tree SHA-1'
+        type: string
+      release_id:
+        description: 'stage-update: existing private draft release ID with verified unsigned APK'
+        type: string
+      asset_id:
+        description: 'stage-update: exact unsigned APK asset ID from that draft'
+        type: string
+      apk_sha256:
+        description: 'stage-update: SHA-256 of the verified unsigned APK'
+        type: string
+      version_code:
+        description: 'stage-update: must exceed the installed baseline (owner verifies latest before dispatch)'
+        type: string
+      version_name:
+        description: 'stage-update: expected DEV version name'
+        type: string
+      authorize_staging:
+        description: 'I authorize staging this exact APK to readers of this repository, without creating a release'
+        type: boolean
+        default: false
+      authorize_public_artifact:
+        description: 'On a PUBLIC repository only: I have explicit authorization for others to download this exact new APK'
+        type: boolean
+        default: false
+permissions:
+  contents: read
+env:
+  APP_REPO: 'shaterguy/android-text-editor'
+  APP_VISIBILITY: 'public'
+  APP_OWNER: 'shaterguy'
+  APP_BRANCH: 'main'
+  APP_PACKAGE: 'com.shaterguy.opentext.dev'
+  APP_CERT: '803da54595c44cd85bc587037f3ed8a3d4ce4290236c732c6c54b87d6ea11200'
+  BASE_REF: 'v0.1.0-dev1'
+  BASE_COMMIT: '679996e7084c3e0b97e70d686c25c09b7b23df16'
+  BASE_TREE: '9ea2e0a5aab67185b9500b2b064fc9c2ef48d9dd'
+  BASE_ASSET: '649447775'
+  BASE_SHA256: 'dc7d83404ffe1364993e82aa9e66d58f526f1e87dc379d7abc8249fbdff77c13'
+  BASE_VERSION_CODE: '1'
+  BASE_VERSION_NAME: '0.1.0-dev1'
+  MIN_NEW_VERSION_CODE: '3'
+jobs:
+  validate-input:
+    if: >-
+      github.event_name == 'workflow_dispatch' && github.repository == 'shaterguy/android-text-editor' &&
+      github.ref == 'refs/heads/main' && github.actor == 'shaterguy' &&
+      github.triggering_actor == 'shaterguy' && github.workflow_ref == 'shaterguy/android-text-editor/.github/workflows/android-dev-sign.yml@refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    outputs:
+      asset: ${{ steps.approved.outputs.asset }}
+      sha256: ${{ steps.approved.outputs.sha256 }}
+      version_code: ${{ steps.approved.outputs.version_code }}
+      version_name: ${{ steps.approved.outputs.version_name }}
+      mode: ${{ steps.approved.outputs.mode }}
+      source: ${{ steps.approved.outputs.source }}
+      tree: ${{ steps.approved.outputs.tree }}
+    steps:
+      - name: Verify owner-scoped source, asset, and input bytes without the signing key
+        id: approved
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TRIGGERING_ACTOR: ${{ github.triggering_actor }}
+          MODE: ${{ inputs.mode }}
+          WANTED_REF: ${{ inputs.source_ref }}
+          WANTED_COMMIT: ${{ inputs.source_commit }}
+          WANTED_TREE: ${{ inputs.source_tree }}
+          WANTED_DRAFT: ${{ inputs.release_id }}
+          WANTED_ASSET: ${{ inputs.asset_id }}
+          WANTED_SHA: ${{ inputs.apk_sha256 }}
+          WANTED_CODE: ${{ inputs.version_code }}
+          WANTED_NAME: ${{ inputs.version_name }}
+          OWNER_STAGING: ${{ inputs.authorize_staging }}
+          OWNER_PUBLIC_ARTIFACT: ${{ inputs.authorize_public_artifact }}
+        run: |
+          set -euo pipefail
+          test "$GITHUB_REPOSITORY" = "$APP_REPO"
+          test "$GITHUB_ACTOR" = "$APP_OWNER" && test "$TRIGGERING_ACTOR" = "$APP_OWNER"
+          test "$GITHUB_REF" = "refs/heads/$APP_BRANCH"
+          test "$GITHUB_WORKFLOW_REF" = "$APP_REPO/.github/workflows/android-dev-sign.yml@refs/heads/$APP_BRANCH"
+          [[ "$(gh api --hostname github.com "repos/$APP_REPO" --jq .visibility)" == "$APP_VISIBILITY" ]]
+          export JAVA_HOME="$JAVA_HOME_21_X64" PATH="$JAVA_HOME_21_X64/bin:$PATH"
+          umask 077
+          temp="$(mktemp -d)"
+          trap 'rm -rf -- "$temp"' EXIT
+          api() { gh api --hostname github.com "repos/$APP_REPO/$1"; }
+          case "$MODE" in
+            sign-check)
+              ref="$BASE_REF"; commit="$BASE_COMMIT"; tree="$BASE_TREE"; asset="$BASE_ASSET"; sha="$BASE_SHA256"; code="$BASE_VERSION_CODE"; version="$BASE_VERSION_NAME"
+              api "releases/tags/$BASE_REF" > "$temp/release.json"
+              jq -e --arg tag "$BASE_REF" --argjson asset "$asset" '.tag_name == $tag and (.assets | any(.id == $asset))' "$temp/release.json" >/dev/null
+              ;;
+            stage-update)
+              [[ "$OWNER_STAGING" == true ]]
+              [[ "$APP_VISIBILITY" == private || "$OWNER_PUBLIC_ARTIFACT" == true ]]
+              ref="$WANTED_REF"; commit="$WANTED_COMMIT"; tree="$WANTED_TREE"; asset="$WANTED_ASSET"; sha="$WANTED_SHA"; code="$WANTED_CODE"; version="$WANTED_NAME"
+              [[ "$WANTED_DRAFT" =~ ^[1-9][0-9]{0,16}$ && "$asset" =~ ^[1-9][0-9]{0,16}$ && "$code" =~ ^[1-9][0-9]{0,8}$ ]]
+              [[ "$code" -ge "$MIN_NEW_VERSION_CODE" ]]
+              api "releases/$WANTED_DRAFT" > "$temp/release.json"
+              jq -e --arg ref "$ref" --arg commit "$commit" --argjson asset "$asset" --arg owner "$APP_OWNER" '.draft == true and .prerelease == true and .author.login == $owner and (.target_commitish == $commit or .target_commitish == $ref) and (.assets | any(.id == $asset and .uploader.login == $owner))' "$temp/release.json" >/dev/null
+              ;;
+            *) exit 2 ;;
+          esac
+          [[ "$ref" =~ ^[A-Za-z0-9][A-Za-z0-9._/-]{0,139}$ && "$ref" != *..* && "$ref" != *//* ]]
+          [[ "$commit" =~ ^[0-9a-f]{40}$ && "$tree" =~ ^[0-9a-f]{40}$ && "$sha" =~ ^[0-9a-f]{64}$ ]]
+          [[ "$asset" =~ ^[1-9][0-9]{0,16}$ && "$code" =~ ^[1-9][0-9]{0,8}$ && "$version" =~ ^[A-Za-z0-9][A-Za-z0-9._+-]{0,64}$ ]]
+          source_ref="$ref"; [[ "$MODE" == sign-check ]] && source_ref="tags/$ref"
+          encoded="$(jq -nr --arg s "$source_ref" '$s|@uri')"
+          api "commits/$encoded" > "$temp/source.json"
+          jq -e --arg commit "$commit" --arg tree "$tree" '.sha == $commit and .commit.tree.sha == $tree' "$temp/source.json" >/dev/null
+          api "releases/assets/$asset" > "$temp/metadata.json"
+          jq -e --argjson id "$asset" --arg sha "sha256:$sha" '.id == $id and (.name|endswith(".apk")) and .size > 0 and .size < 2147483648 and (.digest == $sha or .digest == null)' "$temp/metadata.json" >/dev/null
+          gh api --hostname github.com -H 'Accept: application/octet-stream' "repos/$APP_REPO/releases/assets/$asset" > "$temp/input.apk"
+          printf '%s  %s\n' "$sha" "$temp/input.apk" | sha256sum --check --status
+          tools="$ANDROID_HOME/build-tools/36.0.0"
+          test -x "$tools/aapt" && test -x "$tools/apksigner" && test -x "$tools/zipalign"
+          declaration="$($tools/aapt dump badging "$temp/input.apk" | sed -n '1p')"
+          [[ "$declaration" == "package: name='$APP_PACKAGE' versionCode='$code' versionName='$version'"* ]]
+          if [[ "$MODE" == sign-check ]]; then
+            cert="$($tools/apksigner verify --verbose --print-certs "$temp/input.apk")"
+            grep -Fxq 'Number of signers: 1' <<< "$cert"
+            grep -Fxq "Signer #1 certificate SHA-256 digest: $APP_CERT" <<< "$cert"
+          else
+            # A corrupted signed file must not be mistaken for an unsigned APK.
+            python3 - "$temp/input.apk" <<'PY'
+          import re, sys, zipfile
+          with zipfile.ZipFile(sys.argv[1]) as f:
+              names = f.namelist()
+              if any(re.fullmatch(r'META-INF/[^/]+\.(SF|RSA|DSA|EC)', a, re.I) for a in names):
+                  raise SystemExit('input has v1 signing artifacts')
+              if f.start_dir >= 16:
+                  f.fp.seek(f.start_dir-16)
+                  if f.fp.read(16) == b'APK Sig Block 42':
+                      raise SystemExit('input has an APK signing block')
+          PY
+          fi
+          printf 'asset=%s\nsha256=%s\nversion_code=%s\nversion_name=%s\nmode=%s\nsource=%s\ntree=%s\n' "$asset" "$sha" "$code" "$version" "$MODE" "$commit" "$tree" >> "$GITHUB_OUTPUT"
+          printf 'VERIFIED_DEV_SOURCE=%s\nVERIFIED_DEV_TREE=%s\nVERIFIED_DEV_INPUT_SHA256=%s\n' "$commit" "$tree" "$sha"
+  sign:
+    needs: validate-input
+    if: >-
+      needs.validate-input.result == 'success' && github.event_name == 'workflow_dispatch' &&
+      github.repository == 'shaterguy/android-text-editor' && github.ref == 'refs/heads/main' &&
+      github.actor == 'shaterguy' && github.triggering_actor == 'shaterguy' &&
+      github.workflow_ref == 'shaterguy/android-text-editor/.github/workflows/android-dev-sign.yml@refs/heads/main'
+    runs-on: ubuntu-24.04
+    environment: android-dev-signing
+    timeout-minutes: 20
+    steps:
+      - name: Independently download the approved same-repository bytes
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ASSET: ${{ needs.validate-input.outputs.asset }}
+          SHA256: ${{ needs.validate-input.outputs.sha256 }}
+        run: |
+          set -euo pipefail
+          test "$GITHUB_REPOSITORY" = "$APP_REPO" && test "$GITHUB_REF" = "refs/heads/$APP_BRANCH"
+          test "$GITHUB_WORKFLOW_REF" = "$APP_REPO/.github/workflows/android-dev-sign.yml@refs/heads/$APP_BRANCH"
+          [[ "$(gh api --hostname github.com "repos/$APP_REPO" --jq .visibility)" == "$APP_VISIBILITY" ]]
+          [[ "$ASSET" =~ ^[1-9][0-9]{0,16}$ && "$SHA256" =~ ^[0-9a-f]{64}$ ]]
+          umask 077
+          mkdir "$RUNNER_TEMP/dev-verified"
+          gh api --hostname github.com -H 'Accept: application/octet-stream' "repos/$APP_REPO/releases/assets/$ASSET" > "$RUNNER_TEMP/dev-verified/input.apk"
+          printf '%s  %s\n' "$SHA256" "$RUNNER_TEMP/dev-verified/input.apk" | sha256sum --check --status
+      - name: Sign with the original Android DEV key and verify the payload
+        id: signed
+        shell: bash
+        env:
+          DEV_KEYSTORE: ${{ secrets.ANDROID_DEV_SIGNING_KEYSTORE_B64 }}
+          MODE: ${{ needs.validate-input.outputs.mode }}
+          EXPECTED_CODE: ${{ needs.validate-input.outputs.version_code }}
+          EXPECTED_NAME: ${{ needs.validate-input.outputs.version_name }}
+          EXPECTED_SHA: ${{ needs.validate-input.outputs.sha256 }}
+        run: |
+          set -euo pipefail
+          umask 077
+          [[ "$MODE" == sign-check || "$MODE" == stage-update ]]
+          [[ "$EXPECTED_CODE" =~ ^[1-9][0-9]{0,8}$ && "$EXPECTED_NAME" =~ ^[A-Za-z0-9][A-Za-z0-9._+-]{0,64}$ && "$EXPECTED_SHA" =~ ^[0-9a-f]{64}$ ]]
+          test -n "$DEV_KEYSTORE"
+          work="$(mktemp -d)"
+          trap 'rm -rf -- "$work"' EXIT
+          p="$RUNNER_TEMP/dev-verified/input.apk"
+          test -f "$p" && test ! -L "$p"
+          printf '%s  %s\n' "$EXPECTED_SHA" "$p" | sha256sum --check --status
+          export JAVA_HOME="$JAVA_HOME_21_X64" PATH="$JAVA_HOME_21_X64/bin:$PATH"
+          printf '%s' "$DEV_KEYSTORE" | base64 -d > "$work/signing.keystore"
+          unset DEV_KEYSTORE
+          # Android SDK factory debug-store password is public; the private key is not.
+          export SDK_STORE_PASSWORD=android
+          fp="$(keytool -exportcert -keystore "$work/signing.keystore" -alias androiddebugkey -storepass:env SDK_STORE_PASSWORD | sha256sum | cut -d' ' -f1)"
+          test "$fp" = "$APP_CERT"
+          tools="$ANDROID_HOME/build-tools/36.0.0"
+          "$tools/zipalign" -f -P 16 4 "$p" "$work/aligned.apk"
+          "$tools/apksigner" sign --ks "$work/signing.keystore" --ks-key-alias androiddebugkey --ks-pass env:SDK_STORE_PASSWORD --key-pass env:SDK_STORE_PASSWORD --v2-signing-enabled true --v3-signing-enabled true --out "$work/signed.apk" "$work/aligned.apk"
+          unset SDK_STORE_PASSWORD
+          rm -- "$work/signing.keystore"
+          "$tools/zipalign" -c -P 16 4 "$work/signed.apk"
+          fingerprint="$($tools/apksigner verify --verbose --print-certs "$work/signed.apk")"
+          grep -Fxq 'Number of signers: 1' <<< "$fingerprint"
+          grep -Fxq 'Verified using v2 scheme (APK Signature Scheme v2): true' <<< "$fingerprint"
+          grep -Fxq "Signer #1 certificate SHA-256 digest: $APP_CERT" <<< "$fingerprint"
+          declaration="$($tools/aapt dump badging "$work/signed.apk" | sed -n '1p')"
+          [[ "$declaration" == "package: name='$APP_PACKAGE' versionCode='$EXPECTED_CODE' versionName='$EXPECTED_NAME'"* ]]
+          python3 - "$p" "$work/signed.apk" <<'PY'
+          import hashlib, re, sys, zipfile
+          def payload(p):
+              with zipfile.ZipFile(p) as f:
+                  names = f.namelist()
+                  if len(set(names)) != len(names):
+                      raise SystemExit('duplicate ZIP entry')
+                  if 'AndroidManifest.xml' not in names or any(n.startswith('/') or '\\' in n or '..' in n.split('/') for n in names):
+                      raise SystemExit('invalid APK archive path or missing AndroidManifest.xml')
+                  result = {}
+                  v1 = {}
+                  for n in names:
+                      m = re.fullmatch(r'META-INF/([^/]+)\.(SF|RSA|DSA|EC)', n, re.I)
+                      if m:
+                          v1.setdefault(m.group(1).casefold(), {})[m.group(2).upper()] = n
+                  ignore = set()
+                  for files in v1.values():
+                      if 'SF' in files and ({'RSA', 'DSA', 'EC'} & files.keys()):
+                          ignore.update(files.values())
+                  if ignore:
+                      ignore.update(n for n in names if n.upper() == 'META-INF/MANIFEST.MF')
+                  for n in names:
+                      if n in ignore:
+                          continue
+                      with f.open(n) as s:
+                          result[n] = hashlib.file_digest(s, 'sha256').hexdigest()
+                  return result
+          if payload(sys.argv[1]) != payload(sys.argv[2]):
+              raise SystemExit('APK payload mismatch')
+          print('DEV_SIGNED_PAYLOAD_MATCH=PASS')
+          PY
+          printf 'DEV_SIGNED_CERT_SHA256=%s\nDEV_SIGNED_APK_SHA256=%s\nDEV_SIGNED_PACKAGE=%s\nDEV_SIGNED_VERSION_CODE=%s\n' "$APP_CERT" "$(sha256sum "$work/signed.apk"|cut -d' ' -f1)" "$APP_PACKAGE" "$EXPECTED_CODE"
+          if [[ "$MODE" == stage-update ]]; then
+            f="$RUNNER_TEMP/dev-verified/$APP_PACKAGE-$EXPECTED_NAME.apk"
+            install -m 0600 "$work/signed.apk" "$f"
+            printf 'path=%s\n' "$f" >> "$GITHUB_OUTPUT"
+          else
+            echo 'DEV_SIGN_CHECK=PASS (no upload)'
+          fi
+      - name: Stage owner-authorized DEV APK without changing releases
+        if: ${{ needs.validate-input.outputs.mode == 'stage-update' && steps.signed.outcome == 'success' }}
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: ${{ env.APP_PACKAGE }}-verified-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ steps.signed.outputs.path }}
+          if-no-files-found: error
+          retention-days: 1
