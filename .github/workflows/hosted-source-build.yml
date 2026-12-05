@@ -18,10 +18,10 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 35
     env:
-      SOURCE_COMMIT: '679996e7084c3e0b97e70d686c25c09b7b23df16'
+      SOURCE_COMMIT: 'c30c383f4753a03dc4af54436fd87498dfe9df14'
       EXPECT_PACKAGE: 'com.shaterguy.opentext.dev'
-      EXPECT_CODE: '1'
-      EXPECT_NAME: '0.1.0-dev1'
+      EXPECT_CODE: '2'
+      EXPECT_NAME: '0.1.0-dev2'
     steps:
       - name: Check out the immutable source (not this CI commit)
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
