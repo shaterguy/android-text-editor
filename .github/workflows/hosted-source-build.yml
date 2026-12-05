@@ -1,0 +1,72 @@
+name: GitHub-hosted DEV source build
+
+# Branch-only verification of the source used for a delivered APK. Never deploys,
+# publishes a release, or accesses product signing keys. For another DEV version
+# update SOURCE_COMMIT and expected manifest together on this CI branch.
+on:
+  push:
+    branches: ['ci/github-hosted-dev-build']
+    paths: ['.github/workflows/hosted-source-build.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    if: github.repository == 'shaterguy/android-text-editor' && github.ref == 'refs/heads/ci/github-hosted-dev-build'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    env:
+      SOURCE_COMMIT: '679996e7084c3e0b97e70d686c25c09b7b23df16'
+      EXPECT_PACKAGE: 'com.shaterguy.opentext.dev'
+      EXPECT_CODE: '1'
+      EXPECT_NAME: '0.1.0-dev1'
+    steps:
+      - name: Check out the immutable source (not this CI commit)
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ env.SOURCE_COMMIT }}
+          persist-credentials: false
+      - name: Check source identity
+        run: test "$(git rev-parse HEAD)" = "$SOURCE_COMMIT"
+      - uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3
+        with:
+          distribution: temurin
+          java-version: '21'
+      - name: Ensure Android API 36 and verification tools
+        run: |
+          set -euo pipefail
+          if [[ ! -f "$ANDROID_HOME/platforms/android-36/android.jar" || ! -x "$ANDROID_HOME/build-tools/36.0.0/aapt" ]]; then
+            sdkmanager 'platforms;android-36' 'build-tools;36.0.0'
+          fi
+          test -x "$ANDROID_HOME/build-tools/36.0.0/aapt"
+      - name: Build original DEV variant with no signing material
+        run: |
+          set -euo pipefail
+          cat > "$RUNNER_TEMP/unsigned.gradle" <<'GROOVY'
+          gradle.beforeProject { project ->
+            project.pluginManager.withPlugin('com.android.application') {
+              project.extensions.getByName('androidComponents').finalizeDsl { dsl ->
+                dsl.buildTypes.getByName('debug').signingConfig = null
+              }
+            }
+          }
+          GROOVY
+          bash ./gradlew --no-daemon --init-script "$RUNNER_TEMP/unsigned.gradle" :app:assembleDebug
+          mapfile -t apks < <(find app/build/outputs/apk/debug -maxdepth 1 -type f -name '*.apk' -print)
+          test "${#apks[@]}" -eq 1
+          cp "${apks[0]}" "$RUNNER_TEMP/source-built.apk"
+      - name: Verify unsigned package and print non-secret build receipt
+        run: |
+          set -euo pipefail
+          apk="$RUNNER_TEMP/source-built.apk"
+          bt="$ANDROID_HOME/build-tools/36.0.0"
+          test -s "$apk"
+          "$bt/aapt" dump badging "$apk" > "$RUNNER_TEMP/manifest"
+          head -n 1 "$RUNNER_TEMP/manifest" | grep -F "package: name='$EXPECT_PACKAGE' versionCode='$EXPECT_CODE' versionName='$EXPECT_NAME'" >/dev/null
+          if "$bt/apksigner" verify "$apk" >/dev/null 2>&1; then echo 'Unexpected signing material' >&2; exit 1; fi
+          "$bt/zipalign" -c -P 16 4 "$apk"
+          printf 'SOURCE=%s\nPACKAGE=%s\nVERSION_CODE=%s\nVERSION_NAME=%s\n' "$SOURCE_COMMIT" "$EXPECT_PACKAGE" "$EXPECT_CODE" "$EXPECT_NAME"
+          sha256sum "$apk"
+          echo 'Unsigned, GitHub-hosted; no release, product signing, install, or device operation.'
